@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
 import axios from 'axios';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Info, Search, Tv, Film, Shield } from 'lucide-react';
+import { Info, Search, Tv, Film, Shield, Users } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
+import JoinRoomModal from './JoinRoomModal';
 
 const API_BASE = import.meta.env.VITE_API_BASE || '/api';
 
@@ -87,11 +88,17 @@ export default function Home() {
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState(sessionStorage.getItem('ag_activeTab') || 'movies');
   const [searchQuery, setSearchQuery] = useState('');
+  const [joinOpen, setJoinOpen] = useState(false);
 
   useEffect(() => {
     sessionStorage.setItem('ag_activeTab', activeTab);
   }, [activeTab]);
   const navigate = useNavigate();
+
+  const handleJoinedRoom = (room) => {
+    if (!room?.mediaId || !room?.code) return;
+    navigate(`/play/${room.mediaId}?room=${encodeURIComponent(room.code)}`);
+  };
 
   const fetchLibrary = async (isInitial = false) => {
     try {
@@ -172,7 +179,15 @@ export default function Home() {
             </button>
           </nav>
         </div>
-        <div className="flex items-center space-x-6">
+        <div className="flex items-center space-x-3 sm:space-x-6">
+          <button
+            type="button"
+            onClick={() => setJoinOpen(true)}
+            className="flex items-center space-x-2 bg-gray-800 hover:bg-gray-700 border border-gray-700 text-white px-3 sm:px-4 py-2 rounded-full text-sm font-semibold transition"
+          >
+            <Users size={18} />
+            <span className="hidden sm:inline">Watch together</span>
+          </button>
           <div className="relative flex items-center">
             <Search size={20} className="absolute left-3 text-gray-400 pointer-events-none" />
             <input
@@ -219,6 +234,13 @@ export default function Home() {
           <span className="text-xs font-semibold">Marvel</span>
         </button>
       </div>
+
+      <JoinRoomModal
+        open={joinOpen}
+        onClose={() => setJoinOpen(false)}
+        onJoined={handleJoinedRoom}
+        library={library}
+      />
 
       <main className="pt-32 px-8 md:px-12 max-w-[2000px] mx-auto">
         {activeMedia.length > 0 ? (

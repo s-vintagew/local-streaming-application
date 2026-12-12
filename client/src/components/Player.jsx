@@ -1,11 +1,20 @@
 import { useState, useRef, useEffect } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 import Hls from 'hls.js';
-import { Play, Pause, SkipBack, SkipForward, ArrowLeft, Settings, Volume2, VolumeX, Maximize, Minimize, MessageSquare } from 'lucide-react';
+import { Play, Pause, SkipBack, SkipForward, ArrowLeft, Settings, Volume2, VolumeX, Maximize, Minimize, MessageSquare, Users, Copy, Check, LogOut } from 'lucide-react';
 import ExternalPlayerButton from './ExternalPlayerButton';
 import { motion, AnimatePresence } from 'framer-motion';
+import { getDeviceId } from '../lib/deviceIdentity';
+import {
+  heartbeatWatchRoom,
+  joinWatchRoom,
+  leaveWatchRoom,
+  leaveWatchRoomKeepalive,
+  postWatchRoomState
+} from '../lib/roomsApi';
 
 const STREAM_BASE = import.meta.env.VITE_STREAM_BASE || '/stream';
+const ROOM_DRIFT_SEC = 2.5;
 
 const sessionKey = (mediaId, resolution) => {
   const safeId = String(mediaId).replace(/[^a-zA-Z0-9_-]/g, '');
@@ -86,6 +95,8 @@ const formatTime = (timeInSeconds) => {
 
 export default function Player() {
   const { id } = useParams();
+  const [searchParams] = useSearchParams();
+  const roomCode = (searchParams.get('room') || '').trim().toUpperCase();
   const navigate = useNavigate();
   const videoRef = useRef(null);
   const containerRef = useRef(null);
@@ -97,7 +108,18 @@ export default function Player() {
   const hlsRestartTimer = useRef(null);
   const hlsGenRef = useRef(0);
   const hlsFatalRetries = useRef(0);
+  const roomCodeRef = useRef(roomCode);
+  const isHostRef = useRef(false);
+  const applyingRemoteRef = useRef(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [roomSnapshot, setRoomSnapshot] = useState(null);
+  const [roomError, setRoomError] = useState('');
+  const [roomClosed, setRoomClosed] = useState('');
+  const [isRoomHost, setIsRoomHost] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [showRoomMembers, setShowRoomMembers] = useState(false);
+
+  roomCodeRef.current = roomCode;
 
   useEffect(() => {
     return () => {
@@ -206,6 +228,130 @@ export default function Player() {
 
     scheduleHlsRestart(qual, target);
   };
+
+  const publishRoomState = async (overrides = {}) => {
+    const code = roomCodeRef.current;
+    if (!code || !isHostRef.current || applyingRemoteRef.current) return;
+    const video = videoRef.current;
+    const playing = typeof overrides.playing === 'boolean'
+      ? overrides.playing
+      : !!(video && !video.paused);
+    const positionMs = Number.isFinite(overrides.positionMs)
+      ? overrides.positionMs
+      : Math.floor(absTime() * 1000);
+    try {
+      const snap = await postWatchRoomState(code, { playing, positionMs });
+      setRoomSnapshot(snap);
+    } catch (err) {
+      if (err.status === 404 || err.status === 403) {
+        setRoomClosed(err.message || 'Room ended');
+      }
+    }
+  };
+
+  const publishRoomStateRef = useRef(publishRoomState);
+  publishRoomStateRef.current = publishRoomState;
+
+  const expectedRoomTime = (snap) => {
+    let sec = (snap.positionMs || 0) / 1000;
+    if (snap.playing) {
+      const lag = Math.max(0, ((snap.serverNow || Date.now()) - (snap.updatedAt || Date.now())) / 1000);
+      sec += lag;
+    }
+    return sec;
+  };
+
+  const applyGuestSnapshot = (snap) => {
+    if (!snap || isHostRef.current || applyingRemoteRef.current) return;
+    const video = videoRef.current;
+    if (!video) return;
+
+    const target = expectedRoomTime(snap);
+    const drift = Math.abs(absTime() - target);
+    const shouldSeek = snap.playing ? drift > ROOM_DRIFT_SEC : drift > 0.75;
+
+    applyingRemoteRef.current = true;
+    if (shouldSeek) seekTo(target);
+
+    if (snap.playing && video.paused) {
+      video.play().catch(() => {});
+    } else if (!snap.playing && !video.paused) {
+      video.pause();
+    }
+
+    window.setTimeout(() => {
+      applyingRemoteRef.current = false;
+    }, 400);
+  };
+
+  const applyGuestSnapshotRef = useRef(applyGuestSnapshot);
+  applyGuestSnapshotRef.current = applyGuestSnapshot;
+
+  useEffect(() => {
+    if (!roomCode) return undefined;
+    let cancelled = false;
+
+    const boot = async () => {
+      try {
+        const room = await joinWatchRoom(roomCode);
+        if (cancelled) return;
+        const host = room.hostDeviceId === getDeviceId();
+        isHostRef.current = host;
+        setIsRoomHost(host);
+        setRoomSnapshot(room);
+        setRoomError('');
+        setRoomClosed('');
+        if (!host) applyGuestSnapshotRef.current(room);
+      } catch (err) {
+        if (!cancelled) setRoomError(err.message || 'Could not join room');
+      }
+    };
+
+    boot();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [roomCode]);
+
+  useEffect(() => {
+    if (!roomCode) return undefined;
+    const onPageHide = () => leaveWatchRoomKeepalive(roomCode);
+    window.addEventListener('pagehide', onPageHide);
+    return () => window.removeEventListener('pagehide', onPageHide);
+  }, [roomCode]);
+
+  useEffect(() => {
+    if (!roomCode || roomClosed || roomError) return undefined;
+
+    const poll = async () => {
+      try {
+        const snap = await heartbeatWatchRoom(roomCode);
+        setRoomSnapshot(snap);
+        const host = snap.hostDeviceId === getDeviceId();
+        isHostRef.current = host;
+        setIsRoomHost(host);
+        if (!host) applyGuestSnapshotRef.current(snap);
+      } catch (err) {
+        if (err.status === 404 || err.status === 403) {
+          setRoomClosed(err.message || 'Host left — room closed');
+          setRoomSnapshot(null);
+        }
+      }
+    };
+
+    const pollId = window.setInterval(poll, 1000);
+    const hostPublishId = window.setInterval(() => {
+      if (!isHostRef.current) return;
+      const video = videoRef.current;
+      if (video && !video.paused) publishRoomStateRef.current({ playing: true });
+    }, 2000);
+
+    return () => {
+      window.clearInterval(pollId);
+      window.clearInterval(hostPublishId);
+    };
+  }, [roomCode, roomClosed, roomError]);
 
   useEffect(() => {
     const fetchMetadata = async () => {
@@ -423,6 +569,7 @@ export default function Player() {
   }, [id, activeSubtitle, subtitles]);
 
   const togglePlay = () => {
+    if (roomCode && !isRoomHost) return;
     if (videoRef.current.paused) {
       videoRef.current.play();
     } else {
@@ -452,7 +599,15 @@ export default function Player() {
 
   const handleSeekMouseUp = (e) => {
     setIsSeeking(false);
-    seekTo(parseFloat(e.target.value));
+    if (roomCode && !isRoomHost) return;
+    const next = parseFloat(e.target.value);
+    seekTo(next);
+    if (roomCode && isRoomHost) {
+      publishRoomState({
+        playing: !!(videoRef.current && !videoRef.current.paused),
+        positionMs: Math.floor(next * 1000)
+      });
+    }
   };
 
   const changeQuality = (newQuality) => {
@@ -473,7 +628,31 @@ export default function Player() {
   };
 
   const skip = (amount) => {
-    seekTo(absTime() + amount);
+    if (roomCode && !isRoomHost) return;
+    const next = absTime() + amount;
+    seekTo(next);
+    if (roomCode && isRoomHost) {
+      publishRoomState({
+        playing: !!(videoRef.current && !videoRef.current.paused),
+        positionMs: Math.floor(next * 1000)
+      });
+    }
+  };
+
+  const leaveRoomAndExit = async () => {
+    if (roomCode) await leaveWatchRoom(roomCode);
+    navigate('/');
+  };
+
+  const copyRoomCode = async () => {
+    if (!roomCode) return;
+    try {
+      await navigator.clipboard.writeText(roomCode);
+      setCopiedCode(true);
+      window.setTimeout(() => setCopiedCode(false), 1500);
+    } catch {
+      // ignore
+    }
   };
 
   const handleVolumeChange = (e) => {
@@ -497,8 +676,18 @@ export default function Player() {
       <video
         ref={videoRef}
         className="w-full h-full"
-        onPlay={() => setIsPlaying(true)}
-        onPause={() => setIsPlaying(false)}
+        onPlay={() => {
+          setIsPlaying(true);
+          if (roomCode && isHostRef.current && !applyingRemoteRef.current) {
+            publishRoomState({ playing: true });
+          }
+        }}
+        onPause={() => {
+          setIsPlaying(false);
+          if (roomCode && isHostRef.current && !applyingRemoteRef.current) {
+            publishRoomState({ playing: false });
+          }
+        }}
         onTimeUpdate={handleTimeUpdate}
         onLoadedMetadata={handleLoadedMetadata}
         onWaiting={() => setIsBuffering(true)}
@@ -515,6 +704,73 @@ export default function Player() {
           <p className="player-cue text-center text-lg md:text-2xl font-semibold text-white max-w-4xl whitespace-pre-line leading-snug">
             {cueAt(subtitleCues, currentTime)}
           </p>
+        </div>
+      )}
+
+      {roomCode && (
+        <div className="absolute left-3 top-1/2 -translate-y-1/2 z-30 pointer-events-auto flex items-start gap-2 group/room">
+          <div className={`flex flex-col items-stretch gap-2 bg-black/70 border border-gray-700/80 rounded-2xl px-2.5 py-3 backdrop-blur-md shadow-xl w-[4.75rem] transition-opacity duration-200 group-hover/room:opacity-100 ${showRoomMembers || roomError || roomClosed ? 'opacity-100' : 'opacity-35'}`}>
+            <div className="flex flex-col items-center gap-1 text-center">
+              <Users size={16} className="text-brand-red" />
+              <span className="text-[10px] font-semibold uppercase tracking-wide text-gray-400 leading-tight">
+                {isRoomHost ? 'Host' : 'Guest'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={copyRoomCode}
+              className="font-mono font-bold tracking-widest text-white text-xs hover:text-brand-red transition flex flex-col items-center gap-1 py-1"
+              title="Copy room code"
+            >
+              <span className="break-all leading-tight">{roomCode}</span>
+              {copiedCode ? <Check size={12} className="text-green-400" /> : <Copy size={12} className="text-gray-400" />}
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowRoomMembers((v) => !v)}
+              className="text-[11px] text-gray-300 hover:text-white py-1 rounded-lg bg-white/5"
+              title="Members"
+            >
+              {roomSnapshot?.memberCount || 1} in
+            </button>
+            <button
+              type="button"
+              onClick={leaveRoomAndExit}
+              className="text-gray-300 hover:text-red-400 transition flex justify-center py-1"
+              title="Leave room"
+            >
+              <LogOut size={16} />
+            </button>
+          </div>
+          {(showRoomMembers || roomError || roomClosed) && (
+            <div className="bg-gray-950/95 border border-gray-800 rounded-xl p-3 min-w-[200px] max-w-[240px] shadow-2xl">
+              {showRoomMembers && roomSnapshot?.members && (
+                <>
+                  <p className="text-[10px] uppercase tracking-wider text-gray-500 mb-2 font-semibold">In this room</p>
+                  <ul className="space-y-1 mb-2">
+                    {roomSnapshot.members.map((m) => (
+                      <li key={m.deviceId} className="text-sm text-gray-200 flex justify-between gap-3">
+                        <span className="truncate">{m.name}</span>
+                        {m.isHost && <span className="text-brand-red text-xs font-bold">HOST</span>}
+                      </li>
+                    ))}
+                  </ul>
+                  {!isRoomHost && (
+                    <p className="text-[11px] text-gray-500 mb-2">Host controls play, pause, and seek.</p>
+                  )}
+                </>
+              )}
+              {roomError && <p className="text-sm text-red-400">{roomError}</p>}
+              {roomClosed && (
+                <div className="text-sm text-amber-200">
+                  <p>{roomClosed}</p>
+                  <button type="button" onClick={() => navigate('/')} className="underline mt-1 text-white">
+                    Back to library
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -547,7 +803,13 @@ export default function Player() {
           >
             {/* Top Bar */}
             <div className="flex justify-between items-center p-6 bg-gradient-to-b from-black/70 to-transparent pointer-events-auto">
-              <button onClick={() => navigate(-1)} className="text-white hover:text-gray-300 transition">
+              <button
+                onClick={async () => {
+                  if (roomCode) await leaveWatchRoom(roomCode);
+                  navigate(-1);
+                }}
+                className="text-white hover:text-gray-300 transition"
+              >
                 <ArrowLeft size={32} />
               </button>
               
@@ -630,13 +892,25 @@ export default function Player() {
 
             {/* Center Big Controls */}
             <div className="absolute inset-0 flex items-center justify-center space-x-8 md:space-x-16 pointer-events-none">
-              <button onClick={() => skip(-10)} className="text-white hover:text-gray-300 transition pointer-events-auto bg-black/40 rounded-full p-3 md:p-4 hover:scale-110 active:scale-90">
+              <button
+                onClick={() => skip(-10)}
+                disabled={!!roomCode && !isRoomHost}
+                className="text-white hover:text-gray-300 transition pointer-events-auto bg-black/40 rounded-full p-3 md:p-4 hover:scale-110 active:scale-90 disabled:opacity-40 disabled:hover:scale-100"
+              >
                 <SkipBack size={32} />
               </button>
-              <button onClick={togglePlay} className="text-white hover:text-brand-red transition pointer-events-auto bg-black/40 rounded-full p-4 md:p-6 hover:scale-110 active:scale-90">
+              <button
+                onClick={togglePlay}
+                disabled={!!roomCode && !isRoomHost}
+                className="text-white hover:text-brand-red transition pointer-events-auto bg-black/40 rounded-full p-4 md:p-6 hover:scale-110 active:scale-90 disabled:opacity-40 disabled:hover:scale-100"
+              >
                 {isPlaying ? <Pause size={48} /> : <Play size={48} fill="white" />}
               </button>
-              <button onClick={() => skip(10)} className="text-white hover:text-gray-300 transition pointer-events-auto bg-black/40 rounded-full p-3 md:p-4 hover:scale-110 active:scale-90">
+              <button
+                onClick={() => skip(10)}
+                disabled={!!roomCode && !isRoomHost}
+                className="text-white hover:text-gray-300 transition pointer-events-auto bg-black/40 rounded-full p-3 md:p-4 hover:scale-110 active:scale-90 disabled:opacity-40 disabled:hover:scale-100"
+              >
                 <SkipForward size={32} />
               </button>
             </div>
@@ -655,8 +929,8 @@ export default function Player() {
                   onChange={handleSeekChange}
                   onMouseUp={handleSeekMouseUp}
                   onTouchEnd={handleSeekMouseUp}
-                  className="flex-1 h-1 bg-gray-600 rounded-lg appearance-none cursor-pointer accent-brand-red"
-                  disabled={!duration}
+                  className="flex-1 h-1 bg-gray-600 rounded-lg appearance-none cursor-pointer accent-brand-red disabled:opacity-50"
+                  disabled={!duration || (!!roomCode && !isRoomHost)}
                 />
                 <span className="text-sm font-medium text-gray-300">{formatTime(duration)}</span>
               </div>

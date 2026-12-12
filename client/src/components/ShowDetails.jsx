@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import axios from 'axios';
-import { Play, ArrowLeft, Download } from 'lucide-react';
+import { Play, ArrowLeft, Download, Users } from 'lucide-react';
 import ExternalPlayerButton from './ExternalPlayerButton';
+import { createWatchRoom } from '../lib/roomsApi';
+import { ensureDisplayName, getDisplayName, setDisplayName } from '../lib/deviceIdentity';
 
 const API_BASE = import.meta.env.VITE_API_BASE || '/api';
 const STREAM_BASE = import.meta.env.VITE_STREAM_BASE || '/stream';
@@ -28,6 +30,23 @@ export default function ShowDetails() {
   const navigate = useNavigate();
   const [media, setMedia] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [roomBusyId, setRoomBusyId] = useState(null);
+  const [roomError, setRoomError] = useState('');
+
+  const startRoom = async (mediaId, title) => {
+    setRoomError('');
+    setRoomBusyId(mediaId);
+    try {
+      if (!getDisplayName()) ensureDisplayName();
+      else setDisplayName(getDisplayName());
+      const room = await createWatchRoom({ mediaId, title });
+      navigate(`/play/${mediaId}?room=${encodeURIComponent(room.code)}`);
+    } catch (err) {
+      setRoomError(err.message || 'Could not create room');
+    } finally {
+      setRoomBusyId(null);
+    }
+  };
 
   useEffect(() => {
     const fetchMedia = async () => {
@@ -108,13 +127,23 @@ export default function ShowDetails() {
           </p>
 
           {isMovie && (
-            <div className="flex items-center space-x-4 pointer-events-auto">
+            <div className="flex flex-wrap items-center gap-3 pointer-events-auto">
               <button 
                 onClick={() => navigate(`/play/${media.id}`)}
                 className="flex items-center space-x-2 bg-white text-black px-6 py-3 rounded-lg font-bold hover:bg-gray-200 transition-colors"
               >
                 <Play size={20} fill="currentColor" />
                 <span>Play Now</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={roomBusyId === media.id}
+                onClick={() => startRoom(media.id, media.title)}
+                className="flex items-center space-x-2 bg-brand-red text-white px-6 py-3 rounded-lg font-bold hover:bg-red-600 transition-colors disabled:opacity-60"
+              >
+                <Users size={20} />
+                <span>{roomBusyId === media.id ? 'Starting…' : 'Watch together'}</span>
               </button>
               
               <ExternalPlayerButton mediaId={media.id} />
@@ -127,6 +156,9 @@ export default function ShowDetails() {
                 <span>Download</span>
               </a>
             </div>
+          )}
+          {roomError && (
+            <p className="mt-3 text-sm text-red-400 pointer-events-auto">{roomError}</p>
           )}
         </div>
       </div>
@@ -147,7 +179,7 @@ export default function ShowDetails() {
                     onClick={() => navigate(`/play/${ep.id}`)}
                     className="bg-gray-900 rounded-lg p-4 cursor-pointer hover:bg-gray-800 transition-colors border border-gray-800 hover:border-gray-600 flex items-center justify-between group relative overflow-hidden"
                   >
-                    <div className="flex flex-col z-10 w-full pr-12">
+                    <div className="flex flex-col z-10 w-full pr-28 sm:pr-40">
                       <span className="text-gray-400 text-xs font-semibold uppercase tracking-wider mb-1">Episode {ep.episode}</span>
                       <span className="text-gray-100 font-medium truncate w-full" title={ep.originalTitle}>
                         {ep.title || ep.originalTitle || `Episode ${ep.episode}`}
@@ -155,6 +187,18 @@ export default function ShowDetails() {
                     </div>
                     
                     <div className="absolute right-4 flex space-x-2 z-20">
+                      <button
+                        type="button"
+                        title="Watch together"
+                        disabled={roomBusyId === ep.id}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          startRoom(ep.id, ep.title || ep.originalTitle || media.title);
+                        }}
+                        className="w-10 h-10 rounded-full bg-gray-800 text-gray-300 flex items-center justify-center hover:bg-brand-red hover:text-white transition-colors shadow-sm disabled:opacity-60"
+                      >
+                        <Users size={18} />
+                      </button>
                       <ExternalPlayerButton mediaId={ep.id} variant="icon" />
                       <a 
                         href={downloadHref(ep)}

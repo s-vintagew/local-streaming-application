@@ -6,6 +6,7 @@ import { fileURLToPath } from 'url';
 import { getLibrary, scanMedia, findMediaById } from '../utils/scanner.js';
 import { analyzeProbe } from '../utils/playability.js';
 import { describeSubtitle, getExternalSubtitleVtt, getSubtitleVtt, listExternalSubtitles, resolveExternalSubtitleFile, toPublicSubtitle } from '../utils/subtitles.js';
+import roomsRouter from './rooms.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -17,6 +18,8 @@ if (!fs.existsSync(THUMB_DIR)) {
 }
 
 const router = express.Router();
+
+router.use('/rooms', roomsRouter);
 
 router.get('/library', (req, res) => {
   res.json(getLibrary());
