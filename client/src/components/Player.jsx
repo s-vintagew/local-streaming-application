@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect } from 'react';
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 import Hls from 'hls.js';
-import { Play, Pause, SkipBack, SkipForward, ArrowLeft, Settings, Volume2, VolumeX, Maximize, Minimize, MessageSquare, Users, Copy, Check, LogOut } from 'lucide-react';
+import { Play, Pause, SkipBack, SkipForward, ArrowLeft, Settings, Volume2, VolumeX, Maximize, Minimize, MessageSquare, Users, Copy, Check, LogOut, RefreshCw } from 'lucide-react';
 import ExternalPlayerButton from './ExternalPlayerButton';
 import { motion, AnimatePresence } from 'framer-motion';
 import { getDeviceId } from '../lib/deviceIdentity';
@@ -10,7 +10,8 @@ import {
   joinWatchRoom,
   leaveWatchRoom,
   leaveWatchRoomKeepalive,
-  postWatchRoomState
+  postWatchRoomState,
+  syncWatchRoom
 } from '../lib/roomsApi';
 
 const STREAM_BASE = import.meta.env.VITE_STREAM_BASE || '/stream';
@@ -111,6 +112,7 @@ export default function Player() {
   const roomCodeRef = useRef(roomCode);
   const isHostRef = useRef(false);
   const applyingRemoteRef = useRef(false);
+  const lastSyncAtRef = useRef(0);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [roomSnapshot, setRoomSnapshot] = useState(null);
   const [roomError, setRoomError] = useState('');
@@ -118,6 +120,7 @@ export default function Player() {
   const [isRoomHost, setIsRoomHost] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
   const [showRoomMembers, setShowRoomMembers] = useState(false);
+  const [syncBusy, setSyncBusy] = useState(false);
 
   roomCodeRef.current = roomCode;
 
@@ -261,14 +264,23 @@ export default function Player() {
     return sec;
   };
 
-  const applyGuestSnapshot = (snap) => {
-    if (!snap || isHostRef.current || applyingRemoteRef.current) return;
+  const applyPlaybackSnapshot = (snap, { force = false } = {}) => {
+    if (!snap || applyingRemoteRef.current) return;
     const video = videoRef.current;
     if (!video) return;
 
-    const target = expectedRoomTime(snap);
+    const isSync = force || (snap.syncAt && snap.syncAt > lastSyncAtRef.current);
+    if (!isSync && isHostRef.current) return;
+
+    if (snap.syncAt && snap.syncAt > lastSyncAtRef.current) {
+      lastSyncAtRef.current = snap.syncAt;
+    }
+
+    const target = isSync
+      ? Math.max(0, (snap.positionMs || 0) / 1000)
+      : expectedRoomTime(snap);
     const drift = Math.abs(absTime() - target);
-    const shouldSeek = snap.playing ? drift > ROOM_DRIFT_SEC : drift > 0.75;
+    const shouldSeek = isSync || (snap.playing ? drift > ROOM_DRIFT_SEC : drift > 0.75);
 
     applyingRemoteRef.current = true;
     if (shouldSeek) seekTo(target);
@@ -284,8 +296,8 @@ export default function Player() {
     }, 400);
   };
 
-  const applyGuestSnapshotRef = useRef(applyGuestSnapshot);
-  applyGuestSnapshotRef.current = applyGuestSnapshot;
+  const applyPlaybackSnapshotRef = useRef(applyPlaybackSnapshot);
+  applyPlaybackSnapshotRef.current = applyPlaybackSnapshot;
 
   useEffect(() => {
     if (!roomCode) return undefined;
@@ -301,7 +313,8 @@ export default function Player() {
         setRoomSnapshot(room);
         setRoomError('');
         setRoomClosed('');
-        if (!host) applyGuestSnapshotRef.current(room);
+        if (room.syncAt) lastSyncAtRef.current = room.syncAt;
+        applyPlaybackSnapshotRef.current(room);
       } catch (err) {
         if (!cancelled) setRoomError(err.message || 'Could not join room');
       }
@@ -326,12 +339,14 @@ export default function Player() {
 
     const poll = async () => {
       try {
-        const snap = await heartbeatWatchRoom(roomCode);
+        const snap = await heartbeatWatchRoom(roomCode, {
+          positionMs: Math.floor(absTime() * 1000)
+        });
         setRoomSnapshot(snap);
         const host = snap.hostDeviceId === getDeviceId();
         isHostRef.current = host;
         setIsRoomHost(host);
-        if (!host) applyGuestSnapshotRef.current(snap);
+        applyPlaybackSnapshotRef.current(snap);
       } catch (err) {
         if (err.status === 404 || err.status === 403) {
           setRoomClosed(err.message || 'Host left — room closed');
@@ -644,6 +659,34 @@ export default function Player() {
     navigate('/');
   };
 
+  const syncRoomToLaggard = async () => {
+    if (!roomCode || syncBusy) return;
+    setSyncBusy(true);
+    try {
+      // Push our playhead first so the server can pick a true laggard.
+      await heartbeatWatchRoom(roomCode, {
+        positionMs: Math.floor(absTime() * 1000)
+      });
+      const snap = await syncWatchRoom(roomCode);
+      setRoomSnapshot(snap);
+      applyPlaybackSnapshotRef.current(snap, { force: true });
+      if (isHostRef.current) {
+        await publishRoomState({
+          playing: snap.playing,
+          positionMs: snap.positionMs
+        });
+      }
+    } catch (err) {
+      if (err.status === 404 || err.status === 403) {
+        setRoomClosed(err.message || 'Room ended');
+      } else {
+        setRoomError(err.message || 'Sync failed');
+      }
+    } finally {
+      setSyncBusy(false);
+    }
+  };
+
   const copyRoomCode = async () => {
     if (!roomCode) return;
     try {
@@ -735,6 +778,16 @@ export default function Player() {
             </button>
             <button
               type="button"
+              onClick={syncRoomToLaggard}
+              disabled={syncBusy}
+              className="text-gray-300 hover:text-brand-red transition flex flex-col items-center gap-0.5 py-1 disabled:opacity-50"
+              title="Sync to whoever is furthest behind"
+            >
+              <RefreshCw size={16} className={syncBusy ? 'animate-spin' : ''} />
+              <span className="text-[10px] font-semibold uppercase tracking-wide">Sync</span>
+            </button>
+            <button
+              type="button"
               onClick={leaveRoomAndExit}
               className="text-gray-300 hover:text-red-400 transition flex justify-center py-1"
               title="Leave room"
@@ -755,9 +808,10 @@ export default function Player() {
                       </li>
                     ))}
                   </ul>
-                  {!isRoomHost && (
-                    <p className="text-[11px] text-gray-500 mb-2">Host controls play, pause, and seek.</p>
-                  )}
+                  <p className="text-[11px] text-gray-500 mb-2">
+                    Sync jumps everyone to the furthest-behind viewer.
+                    {!isRoomHost ? ' Host still owns play, pause, and seek.' : ''}
+                  </p>
                 </>
               )}
               {roomError && <p className="text-sm text-red-400">{roomError}</p>}
