@@ -36,7 +36,8 @@ const publicMember = (member) => ({
   deviceId: member.deviceId,
   name: member.name,
   isHost: member.isHost,
-  lastSeen: member.lastSeen
+  lastSeen: member.lastSeen,
+  positionMs: Number.isFinite(member.positionMs) ? member.positionMs : null
 });
 
 const snapshot = (room) => {
@@ -52,11 +53,18 @@ const snapshot = (room) => {
     playing: room.playing,
     positionMs: room.positionMs,
     updatedAt: room.updatedAt,
+    syncAt: room.syncAt || 0,
+    syncedDeviceId: room.syncedDeviceId || null,
     createdAt: room.createdAt,
     members,
     memberCount: members.length,
     serverNow: now()
   };
+};
+
+const setMemberPosition = (member, positionMs) => {
+  if (!member || !Number.isFinite(positionMs)) return;
+  member.positionMs = Math.max(0, Math.floor(positionMs));
 };
 
 const touchRoom = (room) => {
@@ -76,7 +84,8 @@ export const createRoom = ({ mediaId, title, deviceId, name }) => {
     deviceId: String(deviceId),
     name: cleanName(name),
     isHost: true,
-    lastSeen: ts
+    lastSeen: ts,
+    positionMs: 0
   };
 
   const room = {
@@ -88,6 +97,8 @@ export const createRoom = ({ mediaId, title, deviceId, name }) => {
     playing: false,
     positionMs: 0,
     updatedAt: ts,
+    syncAt: 0,
+    syncedDeviceId: null,
     createdAt: ts,
     lastActivity: ts
   };
@@ -126,7 +137,8 @@ export const joinRoom = (code, { deviceId, name }) => {
       deviceId: id,
       name: cleanName(name),
       isHost: id === room.hostDeviceId,
-      lastSeen: ts
+      lastSeen: ts,
+      positionMs: room.positionMs || 0
     });
   }
 
@@ -149,7 +161,10 @@ export const updateRoomState = (code, { deviceId, playing, positionMs, mediaId, 
   }
 
   const host = room.members.get(room.hostDeviceId);
-  if (host) host.lastSeen = now();
+  if (host) {
+    host.lastSeen = now();
+    if (Number.isFinite(positionMs)) setMemberPosition(host, positionMs);
+  }
 
   if (typeof playing === 'boolean') room.playing = playing;
   if (Number.isFinite(positionMs)) {
@@ -163,7 +178,7 @@ export const updateRoomState = (code, { deviceId, playing, positionMs, mediaId, 
   return snapshot(room);
 };
 
-export const heartbeat = (code, { deviceId }) => {
+export const heartbeat = (code, { deviceId, positionMs }) => {
   if (!deviceId) {
     const err = new Error('deviceId is required');
     err.status = 400;
@@ -179,6 +194,49 @@ export const heartbeat = (code, { deviceId }) => {
   }
 
   member.lastSeen = now();
+  setMemberPosition(member, positionMs);
+  touchRoom(room);
+  return snapshot(room);
+};
+
+/** Any member: jump the shared playhead to the furthest-behind reported position. */
+export const syncToLaggard = (code, { deviceId }) => {
+  if (!deviceId) {
+    const err = new Error('deviceId is required');
+    err.status = 400;
+    throw err;
+  }
+
+  const room = getRoom(code);
+  const caller = room.members.get(String(deviceId));
+  if (!caller) {
+    const err = new Error('Not a member of this room');
+    err.status = 403;
+    throw err;
+  }
+
+  caller.lastSeen = now();
+
+  let lagging = null;
+  for (const member of room.members.values()) {
+    if (!Number.isFinite(member.positionMs)) continue;
+    if (!lagging || member.positionMs < lagging.positionMs) {
+      lagging = member;
+    }
+  }
+
+  if (!lagging) {
+    lagging = {
+      deviceId: room.hostDeviceId,
+      positionMs: room.positionMs || 0
+    };
+  }
+
+  const ts = now();
+  room.positionMs = Math.max(0, Math.floor(lagging.positionMs));
+  room.updatedAt = ts;
+  room.syncAt = ts;
+  room.syncedDeviceId = lagging.deviceId;
   touchRoom(room);
   return snapshot(room);
 };

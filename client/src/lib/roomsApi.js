@@ -52,9 +52,21 @@ export const postWatchRoomState = (code, { playing, positionMs }) => {
   });
 };
 
-export const heartbeatWatchRoom = (code) => {
+export const heartbeatWatchRoom = (code, { positionMs } = {}) => {
   const { deviceId } = roomIdentity();
   return jsonFetch(`/rooms/${encodeURIComponent(code)}/heartbeat`, {
+    method: 'POST',
+    body: JSON.stringify({
+      deviceId,
+      ...(Number.isFinite(positionMs) ? { positionMs } : {})
+    })
+  });
+};
+
+/** Align everyone to the furthest-behind viewer (host or guest). */
+export const syncWatchRoom = (code) => {
+  const { deviceId } = roomIdentity();
+  return jsonFetch(`/rooms/${encodeURIComponent(code)}/sync`, {
     method: 'POST',
     body: JSON.stringify({ deviceId })
   });

@@ -6,6 +6,7 @@ import {
   heartbeat,
   joinRoom,
   leaveRoom,
+  syncToLaggard,
   updateRoomState
 } from '../utils/roomsStore.js';
 
@@ -75,8 +76,19 @@ router.post('/:code/state', (req, res) => {
 
 router.post('/:code/heartbeat', (req, res) => {
   try {
+    const { deviceId, positionMs } = req.body || {};
+    const room = heartbeat(req.params.code, { deviceId, positionMs });
+    noStore(res);
+    res.json(room);
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+router.post('/:code/sync', (req, res) => {
+  try {
     const { deviceId } = req.body || {};
-    const room = heartbeat(req.params.code, { deviceId });
+    const room = syncToLaggard(req.params.code, { deviceId });
     noStore(res);
     res.json(room);
   } catch (err) {
