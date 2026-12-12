@@ -7,6 +7,7 @@ export default defineConfig(({ mode }) => {
     envDir: '../',
     plugins: [react()],
     server: {
+      host: '0.0.0.0',
       port: parseInt(process.env.FRONTEND_PORT || env.FRONTEND_PORT || '5173'),
       strictPort: true,
       proxy: {
@@ -19,6 +20,11 @@ export default defineConfig(({ mode }) => {
           changeOrigin: true
         }
       }
+    },
+    preview: {
+      host: '0.0.0.0',
+      port: parseInt(process.env.FRONTEND_PORT || env.FRONTEND_PORT || '5173'),
+      strictPort: true
     }
   }
 })
